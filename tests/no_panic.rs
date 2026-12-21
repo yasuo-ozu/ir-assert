@@ -116,6 +116,16 @@ fn btree_get_or_panic(
     *m.get(&k).unwrap()
 }
 
+// A long array comparison lowers to a call to the bodyless `bcmp` helper.
+fn eq64(a: &[u32; 64], b: &[u32; 64]) -> bool {
+    a == b
+}
+
+// Freeing a `Box` lowers to a call to the bodyless `__rust_dealloc` shim.
+fn free_box(b: Box<u64>) -> u64 {
+    *b
+}
+
 #[test]
 fn test_no_panic_wrapping_add() {
     assert_ir!(no_panic, simple_add);
@@ -271,6 +281,20 @@ fn test_not_no_panic_closure_with_index() {
 #[test]
 fn test_no_panic_and_single_block() {
     assert_ir!(no_panic & basic_blocks.len().eq(1), identity);
+}
+
+// Issue 2: a call to a bodyless, known-safe helper (`bcmp`) must not panic the
+// library — `no_panic` holds.
+#[test]
+fn test_no_panic_bodyless_bcmp() {
+    assert_ir!(no_panic, eq64);
+}
+
+// Issue 2: freeing a `Box` calls the bodyless allocator shim `__rust_dealloc`,
+// which is known not to panic.
+#[test]
+fn test_no_panic_bodyless_dealloc() {
+    assert_ir!(no_panic, free_box);
 }
 
 #[test]
