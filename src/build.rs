@@ -96,6 +96,21 @@ pub(crate) fn build_ir_for_env(
     } else {
         Command::new(ctx.cargo)
     };
+
+    // A pinned toolchain is launched via `rustup run <version> cargo`, which may
+    // resolve to a *stable* cargo. An unstable cargo setting meant for the outer
+    // (possibly nightly) build must not leak into it: with
+    // `CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT` inherited from the environment, a
+    // stable cargo aborts the `--target-dir` build with
+    // `error: missing config key `unstable.build-dir``. ir-assert locates the
+    // generated `.ll` under whichever layout the nested build happens to use
+    // (see `find_ll_file`), so the nested build never needs this flag; the
+    // default-toolchain build (same channel as the outer build) keeps it, so a
+    // nightly outer build still exercises the new layout.
+    if env.rustc.is_some() {
+        cmd.env_remove("CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT");
+    }
+
     cmd.arg("rustc");
     cmd.args(["--manifest-path", &format!("{}/Cargo.toml", ctx.manifest_dir)]);
     if ctx.is_test {
