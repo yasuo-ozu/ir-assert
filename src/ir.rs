@@ -198,12 +198,16 @@ fn is_phi_instruction(line: &str) -> bool {
 pub(crate) fn parse_ir_functions(content: &str) -> Vec<FunctionIr> {
     let mut functions = Vec::new();
     let mut i = 0;
-    let chars: Vec<char> = content.chars().collect();
-    let len = chars.len();
+    // Index by bytes throughout. `i` is only ever advanced to a position right
+    // after a `\n` or `}` (both ASCII), so `content[i..]` always slices on a char
+    // boundary. Using a char index here while the slicing below is byte-based
+    // would misalign on any non-ASCII byte in the IR.
+    let bytes = content.as_bytes();
+    let len = content.len();
 
     while i < len {
         // Look for `define` at the start of a line
-        if (i == 0 || chars[i - 1] == '\n') && content[i..].starts_with("define ") {
+        if (i == 0 || bytes[i - 1] == b'\n') && content[i..].starts_with("define ") {
             // Find end of this line
             let line_end = content[i..].find('\n').map(|n| i + n).unwrap_or(len);
             let line = &content[i..line_end];
@@ -211,10 +215,18 @@ pub(crate) fn parse_ir_functions(content: &str) -> Vec<FunctionIr> {
             // Find the function name (@name)
             if let Some(name_start) = line.find('@') {
                 let abs_name_start = i + name_start + 1;
-                // Find end of name (opening paren)
-                if let Some(paren_offset) = content[abs_name_start..].find('(') {
-                    let name = &content[abs_name_start..abs_name_start + paren_offset];
-
+                let after_at = &content[abs_name_start..];
+                // Extract the function name. Legacy-mangled names (and any name
+                // with special characters) are quoted: `@"_ZN...E"`. Strip the
+                // surrounding quotes so the map key matches the name produced by
+                // `extract_call_target` at call sites, which strips them too.
+                let name = if let Some(stripped) = after_at.strip_prefix('"') {
+                    stripped.find('"').map(|end| &stripped[..end])
+                } else {
+                    // Unquoted name: ends at the opening paren of the signature.
+                    after_at.find('(').map(|paren| &after_at[..paren])
+                };
+                if let Some(name) = name {
                     // Find the LAST `{` on the define line (to skip struct return types like `{ i32, i32 }`)
                     if let Some(brace_offset) = line.rfind('{') {
                         let body_start = i + brace_offset + 1;
@@ -252,4 +264,67 @@ fn find_closing_brace(content: &str, start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn calls_of(f: &FunctionIr) -> Vec<&str> {
+        f.blocks
+            .iter()
+            .flat_map(|b| b.calls.iter())
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn parses_plain_unquoted_name() {
+        let ir = "define i32 @simple(i32 %x) {\nstart:\n  ret i32 %x\n}\n";
+        let fns = parse_ir_functions(ir);
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].name, "simple");
+    }
+
+    // Regression for issue 1: a legacy-mangled name is quoted both where it is
+    // defined and where it is called. The map key (from the definition) must be
+    // stored without quotes so it matches the call target, which is also stored
+    // without quotes.
+    #[test]
+    fn strips_quotes_from_legacy_mangled_definition() {
+        let ir = concat!(
+            "define noundef i32 @\"_ZN1m1fE\"(i32 %x) {\n",
+            "start:\n",
+            "  %0 = tail call noundef i32 @\"_ZN1m1gE\"(i32 %x)\n",
+            "  ret i32 %0\n",
+            "}\n",
+        );
+        let fns = parse_ir_functions(ir);
+        assert_eq!(fns.len(), 1);
+        // Definition name: quotes stripped.
+        assert_eq!(fns[0].name, "_ZN1m1fE");
+        // Call target: also stored without quotes, so a map keyed by the
+        // definition name would resolve this call.
+        assert_eq!(calls_of(&fns[0]), vec!["_ZN1m1gE"]);
+    }
+
+    #[test]
+    fn handles_mixed_quoted_and_unquoted_definitions() {
+        let ir = concat!(
+            "define i32 @plain(i32 %x) {\n",
+            "start:\n",
+            "  ret i32 %x\n",
+            "}\n",
+            "\n",
+            "define i32 @\"_ZN3$LT$x$GT$E\"(i32 %x) {\n",
+            "start:\n",
+            "  ret i32 %x\n",
+            "}\n",
+        );
+        let names: Vec<_> = parse_ir_functions(ir)
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, vec!["plain", "_ZN3$LT$x$GT$E"]);
+    }
 }

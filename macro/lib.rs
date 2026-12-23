@@ -30,6 +30,55 @@ fn unique_hash(input: &TokenStream, predicate: &Expr) -> u64 {
     hasher.finish()
 }
 
+/// Discover the cargo features active in the current compilation.
+///
+/// Proc-macros run inside rustc, so the active features are visible as
+/// `--cfg feature="name"` flags in rustc's command line. (`CARGO_FEATURE_*`
+/// environment variables are only set for build scripts, not proc-macros.)
+///
+/// The nested `cargo rustc` that regenerates the IR is given this exact set, so
+/// its IR — and the name it derives for the container function — matches the
+/// outer build even when the outer build enabled non-default features.
+fn active_features() -> Vec<String> {
+    let args: Vec<String> = std::env::args().collect();
+    features_from_args(&args)
+}
+
+/// Extract the active feature names from a rustc command line.
+fn features_from_args(args: &[String]) -> Vec<String> {
+    fn parse_feature(value: &str) -> Option<String> {
+        // Value looks like: feature="serde"
+        let rest = value.strip_prefix("feature=")?;
+        let name = rest.trim_matches('"');
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_owned())
+        }
+    }
+
+    let mut features = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--cfg" {
+            // `--cfg feature="name"` (two separate arguments).
+            if let Some(value) = iter.next() {
+                if let Some(f) = parse_feature(value) {
+                    features.push(f);
+                }
+            }
+        } else if let Some(value) = arg.strip_prefix("--cfg=") {
+            // `--cfg=feature="name"` (single argument).
+            if let Some(f) = parse_feature(value) {
+                features.push(f);
+            }
+        }
+    }
+    features.sort();
+    features.dedup();
+    features
+}
+
 /// Classify a target expression for codegen.
 enum Target<'a> {
     Closure {
@@ -54,6 +103,7 @@ struct CodegenInput<'a> {
     manifest_dir: String,
     crate_name: String,
     is_test: bool,
+    feature_lits: Vec<LitStr>,
     asm_tag: LitStr,
     prepared: Vec<Target<'a>>,
 }
@@ -97,6 +147,11 @@ impl<'a> CodegenInput<'a> {
             .cloned()
             .unwrap_or_else(|| "unknown".to_string());
 
+        let feature_lits: Vec<LitStr> = active_features()
+            .iter()
+            .map(|f| LitStr::new(f, Span::call_site()))
+            .collect();
+
         let asm_tag = LitStr::new(&format!("/* ir_assert {} {{0}} */", r), Span::call_site());
 
         let prepared: Vec<Target<'a>> = targets
@@ -131,6 +186,7 @@ impl<'a> CodegenInput<'a> {
             manifest_dir,
             crate_name,
             is_test,
+            feature_lits,
             asm_tag,
             prepared,
         }
@@ -229,6 +285,7 @@ impl<'a> CodegenInput<'a> {
             manifest_dir,
             crate_name,
             is_test,
+            feature_lits,
             ..
         } = self;
         quote! {
@@ -242,6 +299,7 @@ impl<'a> CodegenInput<'a> {
                 &{ use #krate::predicate::*; #pred_tokens },
                 #pred_str,
                 &[#(#target_str_lits),*],
+                &[#(#feature_lits),*],
             );
         }
     }
@@ -370,4 +428,56 @@ pub fn __assert_ir_impl(input: TokenStream1) -> TokenStream1 {
 #[proc_macro]
 pub fn __debug_assert_ir_impl(input: TokenStream1) -> TokenStream1 {
     codegen(input.into(), true).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::features_from_args;
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    // Regression for issue 4: the nested IR build must use the same features as
+    // the outer build, which the proc-macro discovers from rustc's cfg flags.
+    #[test]
+    fn reads_features_from_separate_cfg_args() {
+        let a = args(&[
+            "rustc",
+            "--crate-name",
+            "demo",
+            "--cfg",
+            "feature=\"serde\"",
+            "--cfg",
+            "feature=\"default\"",
+            "--cfg",
+            "test",
+        ]);
+        assert_eq!(features_from_args(&a), vec!["default", "serde"]);
+    }
+
+    #[test]
+    fn reads_features_from_joined_cfg_args() {
+        let a = args(&["rustc", "--cfg=feature=\"alloc\"", "--cfg=debug_assertions"]);
+        assert_eq!(features_from_args(&a), vec!["alloc"]);
+    }
+
+    #[test]
+    fn ignores_non_feature_cfgs_and_dedups() {
+        let a = args(&[
+            "--cfg",
+            "unix",
+            "--cfg",
+            "feature=\"a\"",
+            "--cfg",
+            "feature=\"a\"",
+        ]);
+        assert_eq!(features_from_args(&a), vec!["a"]);
+    }
+
+    #[test]
+    fn no_features_yields_empty() {
+        let a = args(&["rustc", "--crate-name", "demo", "--edition", "2021"]);
+        assert!(features_from_args(&a).is_empty());
+    }
 }

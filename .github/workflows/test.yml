@@ -24,13 +24,33 @@ jobs:
       - name: Run doctests
         run: cargo test --workspace --doc
 
-      - name: Run UI tests
-        run: cargo test --test ui
-
       - name: Generate docs
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --all-features --no-deps
+
+  # trybuild compares compiler diagnostics against committed `.stderr`
+  # snapshots, whose exact wording drifts between rustc releases. Run them on a
+  # pinned toolchain so they stay deterministic instead of breaking whenever the
+  # floating `stable` channel advances; bump this pin (and regenerate the
+  # snapshots with TRYBUILD=overwrite) deliberately.
+  ui:
+    name: ui tests (trybuild, pinned)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Rust 1.91
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91"
+
+      - name: Run UI tests
+        run: cargo test --test ui
+
   test:
     name: test (${{ matrix.os }}, rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
@@ -65,3 +85,48 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --all-features --tests -- --skip ui
+
+  # Exercise both of cargo's target-directory layouts (issue 3). ir-assert finds
+  # the generated `.ll` file by walking the target tree, so it must cope with:
+  #   * the classic layout, with artifacts under `<profile>/deps/`; and
+  #   * cargo's new build-dir layout, with artifacts under
+  #     `<profile>/build/<pkg>/<hash>/out/`.
+  # The new layout is a nightly-only unstable feature, so both legs run on
+  # nightly and the env var selects the layout. The stable `test` job above
+  # already covers the classic layout on released toolchains.
+  target-layout:
+    name: target layout (${{ matrix.layout.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        layout:
+          - name: deps (classic)
+            new_layout: "false"
+          - name: build-dir (new)
+            new_layout: "true"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+
+      - name: Install required rustc toolchains and targets
+        run: |
+          rustup toolchain install 1.80 1.90
+          rustup target add --toolchain nightly wasm32-unknown-unknown x86_64-unknown-linux-gnu
+          rustup target add --toolchain 1.80 wasm32-unknown-unknown x86_64-unknown-linux-gnu
+
+      # `cargo +nightly` guarantees the outer build is driven by nightly cargo,
+      # which is what honours CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT; a stable cargo
+      # would silently ignore the variable and both legs would test one layout.
+      - name: Run tests
+        env:
+          CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT: ${{ matrix.layout.new_layout }}
+        run: cargo +nightly test --workspace --all-features --tests -- --skip ui
