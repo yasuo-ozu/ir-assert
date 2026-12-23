@@ -24,13 +24,33 @@ jobs:
       - name: Run doctests
         run: cargo test --workspace --doc
 
-      - name: Run UI tests
-        run: cargo test --test ui
-
       - name: Generate docs
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --all-features --no-deps
+
+  # trybuild compares compiler diagnostics against committed `.stderr`
+  # snapshots, whose exact wording drifts between rustc releases. Run them on a
+  # pinned toolchain so they stay deterministic instead of breaking whenever the
+  # floating `stable` channel advances; bump this pin (and regenerate the
+  # snapshots with TRYBUILD=overwrite) deliberately.
+  ui:
+    name: ui tests (trybuild, pinned)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Rust 1.91
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91"
+
+      - name: Run UI tests
+        run: cargo test --test ui
+
   test:
     name: test (${{ matrix.os }}, rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
