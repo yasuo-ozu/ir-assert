@@ -74,18 +74,11 @@ fn check_toolchain_available(rustup: &str, version: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Build IR for a specific environment using `cargo rustc`.
-pub(crate) fn build_ir_for_env(
-    ctx: &BuildContext<'_>,
-    env: &EnvSpec,
-    ir_target_dir: &Path,
-) -> Result<(), String> {
-    if let Some(version) = env.rustc {
-        if !check_toolchain_available(ctx.rustup, version) {
-            return Err(format!("toolchain {} is not available", version));
-        }
-    }
-
+/// Assemble (but do not run) the `cargo rustc` command that regenerates the IR
+/// for `env`. Kept separate from `build_ir_for_env` so the argument and
+/// environment assembly can be unit-tested. The only side effect is creating the
+/// Windows no-op linker script under `ir_target_dir`.
+fn build_cargo_command(ctx: &BuildContext<'_>, env: &EnvSpec, ir_target_dir: &Path) -> Command {
     // Use "cargo" from PATH (rustup proxy) for non-default toolchains
     // since `+version` syntax requires the proxy, not the toolchain binary.
     // Use `$CARGO` for the default toolchain for exact compatibility.
@@ -98,17 +91,22 @@ pub(crate) fn build_ir_for_env(
     };
 
     // A pinned toolchain is launched via `rustup run <version> cargo`, which may
-    // resolve to a *stable* cargo. An unstable cargo setting meant for the outer
-    // (possibly nightly) build must not leak into it: with
-    // `CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT` inherited from the environment, a
+    // resolve to a *stable* cargo. Unstable cargo settings meant for the outer
+    // (possibly nightly) build must not leak into it — e.g. with
+    // `CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT` inherited from the environment a
     // stable cargo aborts the `--target-dir` build with
     // `error: missing config key `unstable.build-dir``. ir-assert locates the
     // generated `.ll` under whichever layout the nested build happens to use
-    // (see `find_ll_file`), so the nested build never needs this flag; the
-    // default-toolchain build (same channel as the outer build) keeps it, so a
-    // nightly outer build still exercises the new layout.
+    // (see `find_ll_file`), so the nested build never needs these flags. Strip
+    // every `CARGO_UNSTABLE_*` for a pinned toolchain; the default-toolchain
+    // build (same channel as the outer build) keeps them, so a nightly outer
+    // build still exercises the new layout.
     if env.rustc.is_some() {
-        cmd.env_remove("CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT");
+        for key in std::env::vars_os().map(|(k, _)| k) {
+            if key.to_str().is_some_and(|k| k.starts_with("CARGO_UNSTABLE_")) {
+                cmd.env_remove(&key);
+            }
+        }
     }
 
     cmd.arg("rustc");
@@ -168,6 +166,26 @@ pub(crate) fn build_ir_for_env(
     cmd.env("RUSTC_BOOTSTRAP", "1");
     cmd.arg("-Zcrate-attr=feature(asm_experimental_arch)");
 
+    cmd
+}
+
+/// Build IR for a specific environment using `cargo rustc`.
+pub(crate) fn build_ir_for_env(
+    ctx: &BuildContext<'_>,
+    env: &EnvSpec,
+    ir_target_dir: &Path,
+) -> Result<(), String> {
+    if let Some(version) = env.rustc {
+        if !check_toolchain_available(ctx.rustup, version) {
+            return Err(format!("toolchain {} is not available", version));
+        }
+    }
+
+    // Assemble the nested `cargo rustc` invocation. Extracted into
+    // `build_cargo_command` so the argument/environment assembly is unit-testable
+    // without executing cargo.
+    let mut cmd = build_cargo_command(ctx, env, ir_target_dir);
+
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     let output = cmd
@@ -199,6 +217,11 @@ pub(crate) fn build_ir_for_env(
 /// prefix. Only prefix matches are considered: we never fall back to another
 /// crate's file, so a genuinely missing file is reported as not found rather than
 /// silently reading unrelated IR.
+///
+/// Limitation: the search assumes the build directory lives under
+/// `ir_target_dir`. If cargo's build directory is relocated away from the target
+/// directory (e.g. `build.build-dir` / `CARGO_BUILD_BUILD_DIR`), the emitted
+/// `.ll` lands outside this subtree and is not found.
 fn find_ll_file(
     ir_target_dir: &Path,
     crate_name: &str,
@@ -373,8 +396,77 @@ pub(crate) fn load_all_envs(
 
 #[cfg(test)]
 mod tests {
-    use super::find_ll_file;
+    use super::{build_cargo_command, find_ll_file, BuildContext};
+    use crate::env::EnvSpec;
     use std::path::{Path, PathBuf};
+
+    fn ctx_with<'a>(features: &'a [&'a str]) -> BuildContext<'a> {
+        BuildContext {
+            cargo: "cargo",
+            rustup: "rustup",
+            manifest_dir: "/workspace/demo",
+            crate_name: "demo",
+            is_test: true,
+            features,
+        }
+    }
+
+    fn args_of(cmd: &std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    // Issue 4: the nested build must reproduce the outer build's exact feature
+    // set, so it disables defaults and lists every active feature explicitly.
+    #[test]
+    fn nested_build_reproduces_feature_set() {
+        let ctx = ctx_with(&["alloc", "serde"]);
+        let cmd = build_cargo_command(&ctx, &EnvSpec::DEFAULT, Path::new("/tmp/ir"));
+        let args = args_of(&cmd);
+        assert!(
+            args.iter().any(|a| a == "--no-default-features"),
+            "{args:?}"
+        );
+        let i = args
+            .iter()
+            .position(|a| a == "--features")
+            .expect("--features present");
+        assert_eq!(args[i + 1], "alloc,serde");
+    }
+
+    #[test]
+    fn nested_build_without_features_omits_features_flag() {
+        let ctx = ctx_with(&[]);
+        let cmd = build_cargo_command(&ctx, &EnvSpec::DEFAULT, Path::new("/tmp/ir"));
+        let args = args_of(&cmd);
+        assert!(args.iter().any(|a| a == "--no-default-features"));
+        assert!(!args.iter().any(|a| a == "--features"), "{args:?}");
+    }
+
+    // Issue 3 fallout: a pinned (possibly stable) toolchain must not inherit the
+    // outer build's unstable cargo flags, which a stable cargo rejects. The
+    // default-toolchain build (same channel as the outer build) must keep them.
+    #[test]
+    fn pinned_toolchain_strips_unstable_cargo_env() {
+        let key = "CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT";
+        std::env::set_var(key, "true");
+
+        let ctx = ctx_with(&[]);
+        let pinned = build_cargo_command(&ctx, &EnvSpec::rustc("1.80"), Path::new("/tmp/ir"));
+        let stripped = pinned
+            .get_envs()
+            .any(|(k, v)| k == std::ffi::OsStr::new(key) && v.is_none());
+        assert!(stripped, "pinned build should clear {key}");
+
+        let default = build_cargo_command(&ctx, &EnvSpec::DEFAULT, Path::new("/tmp/ir"));
+        let touched = default
+            .get_envs()
+            .any(|(k, _)| k == std::ffi::OsStr::new(key));
+        assert!(!touched, "default build should not touch {key}");
+
+        std::env::remove_var(key);
+    }
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

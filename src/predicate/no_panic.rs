@@ -30,6 +30,13 @@ fn is_panic_function(name: &str) -> bool {
 /// memory operations; following them is impossible (they have no body) and
 /// unnecessary (they cannot panic).
 fn is_known_nonpanic_external(name: &str) -> bool {
+    // The allocation-error handler is NOT safe: by default it aborts, but a
+    // user-defined `#[alloc_error_handler]` may panic. Never whitelist it, even
+    // though its name contains the `__rust_alloc` fragment matched below.
+    if name.contains("__rust_alloc_error_handler") {
+        return false;
+    }
+
     // libc memory helpers are emitted as unmangled C symbols.
     matches!(name, "bcmp" | "memcmp" | "memcpy" | "memmove" | "memset")
         // Rust's allocator shims. Under legacy mangling they appear verbatim
@@ -220,5 +227,8 @@ mod tests {
             "_RNvCs1_7___rustc14___rust_dealloc"
         ));
         assert!(!is_known_nonpanic_external("my_function"));
+        // The allocation-error handler must not be whitelisted even though its
+        // name contains the `__rust_alloc` fragment: a custom handler may panic.
+        assert!(!is_known_nonpanic_external("__rust_alloc_error_handler"));
     }
 }
