@@ -54,9 +54,8 @@ pub(crate) struct BuildContext<'a> {
     pub manifest_dir: &'a str,
     pub crate_name: &'a str,
     pub is_test: bool,
-    /// The cargo features active in the outer build, discovered by the proc-macro
-    /// from rustc's `--cfg feature="..."` flags. The nested IR build is given the
-    /// same set so its IR (and container-function name) matches the outer build.
+    /// Outer-build cargo features (from rustc's `--cfg feature="..."`). The nested
+    /// build is given the same set so its container-function name matches.
     pub features: &'a [&'a str],
 }
 
@@ -75,9 +74,8 @@ fn check_toolchain_available(rustup: &str, version: &str) -> bool {
 }
 
 /// Assemble (but do not run) the `cargo rustc` command that regenerates the IR
-/// for `env`. Kept separate from `build_ir_for_env` so the argument and
-/// environment assembly can be unit-tested. The only side effect is creating the
-/// Windows no-op linker script under `ir_target_dir`.
+/// for `env`. Split from `build_ir_for_env` so the assembly is unit-testable; the
+/// only side effect is writing the Windows no-op linker script under `ir_target_dir`.
 fn build_cargo_command(ctx: &BuildContext<'_>, env: &EnvSpec, ir_target_dir: &Path) -> Command {
     // Use "cargo" from PATH (rustup proxy) for non-default toolchains
     // since `+version` syntax requires the proxy, not the toolchain binary.
@@ -90,17 +88,11 @@ fn build_cargo_command(ctx: &BuildContext<'_>, env: &EnvSpec, ir_target_dir: &Pa
         Command::new(ctx.cargo)
     };
 
-    // A pinned toolchain is launched via `rustup run <version> cargo`, which may
-    // resolve to a *stable* cargo. Unstable cargo settings meant for the outer
-    // (possibly nightly) build must not leak into it — e.g. with
-    // `CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT` inherited from the environment a
-    // stable cargo aborts the `--target-dir` build with
-    // `error: missing config key `unstable.build-dir``. ir-assert locates the
-    // generated `.ll` under whichever layout the nested build happens to use
-    // (see `find_ll_file`), so the nested build never needs these flags. Strip
-    // every `CARGO_UNSTABLE_*` for a pinned toolchain; the default-toolchain
-    // build (same channel as the outer build) keeps them, so a nightly outer
-    // build still exercises the new layout.
+    // A pinned toolchain runs via `rustup run <version> cargo`, which may be a
+    // stable cargo that aborts on an inherited `CARGO_UNSTABLE_*` (e.g. a nightly
+    // outer build's `CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT`). `find_ll_file` copes
+    // with either layout, so strip them here. The default-toolchain build keeps
+    // them, so a nightly outer build still exercises the new layout.
     if env.rustc.is_some() {
         for key in std::env::vars_os().map(|(k, _)| k) {
             if key.to_str().is_some_and(|k| k.starts_with("CARGO_UNSTABLE_")) {
@@ -117,12 +109,9 @@ fn build_cargo_command(ctx: &BuildContext<'_>, env: &EnvSpec, ir_target_dir: &Pa
         cmd.arg("--lib");
     }
 
-    // Reproduce the outer build's exact feature set. We disable defaults and list
-    // every active feature explicitly so the resolved set matches regardless of
-    // whether the outer build used default features or `--no-default-features`.
-    // Without this the nested build always used the default features, which could
-    // change macro expansions (and therefore the container-function name) when the
-    // outer build was run with a different feature set.
+    // Reproduce the outer build's exact feature set: disable defaults and list
+    // every active feature, so macro expansion (and thus the container-function
+    // name) matches however the outer build was configured.
     cmd.arg("--no-default-features");
     if !ctx.features.is_empty() {
         cmd.args(["--features", &ctx.features.join(",")]);
@@ -181,9 +170,6 @@ pub(crate) fn build_ir_for_env(
         }
     }
 
-    // Assemble the nested `cargo rustc` invocation. Extracted into
-    // `build_cargo_command` so the argument/environment assembly is unit-testable
-    // without executing cargo.
     let mut cmd = build_cargo_command(ctx, env, ir_target_dir);
 
     cmd.stdout(Stdio::piped());
@@ -203,25 +189,17 @@ pub(crate) fn build_ir_for_env(
     Ok(())
 }
 
-/// Find the `.ll` file produced by `cargo rustc`.
+/// Find the `.ll` file produced by `cargo rustc`: the newest file whose name
+/// starts with the crate prefix, within `<ir_target_dir>/[<triple>/]<profile>/`.
 ///
-/// The search is scoped to the `<ir_target_dir>/[<triple>/]<profile>/` subtree —
-/// the same target-triple and profile the build used — and that subtree is walked
-/// recursively. Scoping keeps a cross-target build (`<triple>/release/...`) from
-/// being confused with the host build (`release/...`), which share `ir_target_dir`
-/// because the triple does not get its own target dir. Walking the subtree (rather
-/// than looking only in `deps/`) covers both the old layout (`.../deps/`) and
-/// cargo's new build-dir layout (`.../build/<pkg>/<hash>/out/`).
+/// The subtree is walked recursively to cover both the old `deps/` layout and
+/// cargo's new `build/<pkg>/<hash>/out/` layout. Scoping to `<triple>/<profile>/`
+/// stops a cross-target build being mistaken for the host build (they share
+/// `ir_target_dir`). Only prefix matches count — a missing file is reported as not
+/// found rather than reading another crate's IR.
 ///
-/// Returns the most recently modified file whose name starts with the crate's
-/// prefix. Only prefix matches are considered: we never fall back to another
-/// crate's file, so a genuinely missing file is reported as not found rather than
-/// silently reading unrelated IR.
-///
-/// Limitation: the search assumes the build directory lives under
-/// `ir_target_dir`. If cargo's build directory is relocated away from the target
-/// directory (e.g. `build.build-dir` / `CARGO_BUILD_BUILD_DIR`), the emitted
-/// `.ll` lands outside this subtree and is not found.
+/// Limitation: assumes the build dir lives under `ir_target_dir`; a relocated
+/// `build.build-dir` / `CARGO_BUILD_BUILD_DIR` puts the `.ll` outside it.
 fn find_ll_file(
     ir_target_dir: &Path,
     crate_name: &str,
@@ -248,7 +226,7 @@ fn collect_ll_files(
     depth: usize,
     best: &mut Option<(PathBuf, std::time::SystemTime)>,
 ) {
-    // Bound the recursion to guard against unexpectedly deep trees or symlink loops.
+    // Bound recursion against deep trees or symlink loops.
     const MAX_DEPTH: usize = 16;
     if depth > MAX_DEPTH {
         return;
@@ -417,8 +395,7 @@ mod tests {
             .collect()
     }
 
-    // Issue 4: the nested build must reproduce the outer build's exact feature
-    // set, so it disables defaults and lists every active feature explicitly.
+    // Issue 4: nested build reproduces the outer feature set exactly.
     #[test]
     fn nested_build_reproduces_feature_set() {
         let ctx = ctx_with(&["alloc", "serde"]);
@@ -444,9 +421,8 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--features"), "{args:?}");
     }
 
-    // Issue 3 fallout: a pinned (possibly stable) toolchain must not inherit the
-    // outer build's unstable cargo flags, which a stable cargo rejects. The
-    // default-toolchain build (same channel as the outer build) must keep them.
+    // Issue 3 fallout: a pinned (maybe stable) toolchain must not inherit the
+    // outer `CARGO_UNSTABLE_*`; the default toolchain must keep it.
     #[test]
     fn pinned_toolchain_strips_unstable_cargo_env() {
         let key = "CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT";
@@ -483,9 +459,7 @@ mod tests {
         std::fs::write(path, "; ir\n").unwrap();
     }
 
-    // Regression for issue 3: the IR file must be found in cargo's new build-dir
-    // layout (under `<profile>/build/<pkg>/<hash>/out/`), not only the old
-    // `<profile>/deps/` location.
+    // Issue 3: find the IR under cargo's new build-dir layout, not only `deps/`.
     #[test]
     fn finds_ll_in_new_build_dir_layout() {
         let root = temp_root("new");
@@ -514,8 +488,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // Regression for issue 3: never fall back to another crate's IR file. A
-    // missing file for this crate must be reported as not found.
+    // Issue 3: never fall back to another crate's IR; report missing as not found.
     #[test]
     fn does_not_fall_back_to_another_crate() {
         let root = temp_root("fallback");
@@ -524,10 +497,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // A `target(...)` env and the host env share `ir_target_dir` (the triple does
-    // not get its own target dir), so the search must stay scoped to the right
-    // `<triple>/<profile>/` subtree. Here the cross-target file is newer, yet the
-    // host lookup must not pick it up, and vice versa.
+    // Host and `target(...)` envs share `ir_target_dir`, so lookups must stay
+    // scoped to their `<triple>/<profile>/` subtree even when the other is newer.
     #[test]
     fn isolates_host_from_cross_target_subtree() {
         let root = temp_root("triple");

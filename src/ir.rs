@@ -198,10 +198,9 @@ fn is_phi_instruction(line: &str) -> bool {
 pub(crate) fn parse_ir_functions(content: &str) -> Vec<FunctionIr> {
     let mut functions = Vec::new();
     let mut i = 0;
-    // Index by bytes throughout. `i` is only ever advanced to a position right
-    // after a `\n` or `}` (both ASCII), so `content[i..]` always slices on a char
-    // boundary. Using a char index here while the slicing below is byte-based
-    // would misalign on any non-ASCII byte in the IR.
+    // Index by bytes throughout: `i` only ever lands just after a `\n` or `}`
+    // (both ASCII), so `content[i..]` always slices on a char boundary. A char
+    // index mixed with the byte slicing below would misalign on any non-ASCII byte.
     let bytes = content.as_bytes();
     let len = content.len();
 
@@ -216,10 +215,9 @@ pub(crate) fn parse_ir_functions(content: &str) -> Vec<FunctionIr> {
             if let Some(name_start) = line.find('@') {
                 let abs_name_start = i + name_start + 1;
                 let after_at = &content[abs_name_start..];
-                // Extract the function name. Legacy-mangled names (and any name
-                // with special characters) are quoted: `@"_ZN...E"`. Strip the
-                // surrounding quotes so the map key matches the name produced by
-                // `extract_call_target` at call sites, which strips them too.
+                // Legacy-mangled names (and any with special chars) are quoted:
+                // `@"_ZN...E"`. Strip the quotes so keys match `extract_call_target`,
+                // which strips them at call sites too.
                 let name = if let Some(stripped) = after_at.strip_prefix('"') {
                     stripped.find('"').map(|end| &stripped[..end])
                 } else {

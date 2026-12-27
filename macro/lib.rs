@@ -30,15 +30,10 @@ fn unique_hash(input: &TokenStream, predicate: &Expr) -> u64 {
     hasher.finish()
 }
 
-/// Discover the cargo features active in the current compilation.
-///
-/// Proc-macros run inside rustc, so the active features are visible as
-/// `--cfg feature="name"` flags in rustc's command line. (`CARGO_FEATURE_*`
-/// environment variables are only set for build scripts, not proc-macros.)
-///
-/// The nested `cargo rustc` that regenerates the IR is given this exact set, so
-/// its IR — and the name it derives for the container function — matches the
-/// outer build even when the outer build enabled non-default features.
+/// Cargo features active in the current compilation, read from rustc's
+/// `--cfg feature="name"` flags (proc-macros see these; `CARGO_FEATURE_*` is
+/// build-scripts only). The nested IR build is given the same set so its
+/// container-function name matches the outer build's.
 fn active_features() -> Vec<String> {
     let args: Vec<String> = std::env::args().collect();
     features_from_args(&args)
@@ -438,8 +433,7 @@ mod tests {
         parts.iter().map(|s| s.to_string()).collect()
     }
 
-    // Regression for issue 4: the nested IR build must use the same features as
-    // the outer build, which the proc-macro discovers from rustc's cfg flags.
+    // Issue 4: features are read from rustc's cfg flags for the nested build.
     #[test]
     fn reads_features_from_separate_cfg_args() {
         let a = args(&[
