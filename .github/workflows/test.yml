@@ -73,6 +73,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Confirm each configured macOS runner is the expected arch: GA_MACOS_RUNNER
+      # must be Apple Silicon (arm64), GA_MACOS_INTEL_RUNNER must be Intel (x86_64).
+      - name: Verify macOS runner architecture
+        if: runner.os == 'macOS'
+        env:
+          MACOS_ARM: ${{ vars.GA_MACOS_RUNNER }}
+          MACOS_INTEL: ${{ vars.GA_MACOS_INTEL_RUNNER }}
+          OS: ${{ matrix.os }}
+        run: |
+          arch=$(uname -m)
+          echo "os=$OS arch=$arch"
+          if [ "$OS" = "$MACOS_ARM" ]; then
+            [ "$arch" = "arm64" ] || { echo "::error::expected arm64 on $OS, got $arch"; exit 1; }
+            echo "confirmed Apple Silicon (arm64)"
+          elif [ "$OS" = "$MACOS_INTEL" ]; then
+            [ "$arch" = "x86_64" ] || { echo "::error::expected x86_64 on $OS, got $arch"; exit 1; }
+            echo "confirmed Intel (x86_64)"
+          fi
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
