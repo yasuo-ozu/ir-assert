@@ -42,17 +42,24 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       os: ${{ steps.matrix.outputs.os }}
+      macos_arm: ${{ steps.matrix.outputs.macos_arm }}
+      macos_intel: ${{ steps.matrix.outputs.macos_intel }}
     steps:
       - id: matrix
         env:
           MACOS_ARM: ${{ vars.GA_MACOS_RUNNER }}
           MACOS_INTEL: ${{ vars.GA_MACOS_INTEL_RUNNER }}
         run: |
-          os=$(jq -cn --arg arm "$MACOS_ARM" --arg intel "$MACOS_INTEL" '
+          # Resolve each macOS runner: unset -> default label, `no` -> skip the leg.
+          arm="${MACOS_ARM:-macos-latest}";       [ "$arm" = "no" ]   && arm=""
+          intel="${MACOS_INTEL:-macos-15-intel}"; [ "$intel" = "no" ] && intel=""
+          os=$(jq -cn --arg arm "$arm" --arg intel "$intel" '
             ["ubuntu-latest", "windows-latest"]
             + (if $arm   != "" then [$arm]   else [] end)
             + (if $intel != "" then [$intel] else [] end)')
           echo "os=$os" >> "$GITHUB_OUTPUT"
+          echo "macos_arm=$arm" >> "$GITHUB_OUTPUT"
+          echo "macos_intel=$intel" >> "$GITHUB_OUTPUT"
 
   test:
     needs: setup
@@ -78,8 +85,8 @@ jobs:
       - name: Verify macOS runner architecture
         if: runner.os == 'macOS'
         env:
-          MACOS_ARM: ${{ vars.GA_MACOS_RUNNER }}
-          MACOS_INTEL: ${{ vars.GA_MACOS_INTEL_RUNNER }}
+          MACOS_ARM: ${{ needs.setup.outputs.macos_arm }}
+          MACOS_INTEL: ${{ needs.setup.outputs.macos_intel }}
           OS: ${{ matrix.os }}
         run: |
           arch=$(uname -m)
