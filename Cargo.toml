@@ -1,7 +1,7 @@
 [package]
 name = "ir-assert"
 description = "in-test assertion over its compiled llvm-ir"
-version = "0.1.1"
+version = "0.1.2"
 authors = ["Yasuo Ozu <yasuo@ozu.email>"]
 edition = "2021"
 rust-version = "1.71"
@@ -14,7 +14,7 @@ license = "MIT"
 path = "src/lib.rs"
 
 [dependencies]
-ir-assert-macro = { path = "macro", version = "0.1.1" }
+ir-assert-macro = { path = "macro", version = "0.1.2" }
 
 [dev-dependencies]
 subcrate = { version = "=0.4.1", default-features = false, features = ["build"] }
