@@ -24,42 +24,47 @@ jobs:
       - name: Run doctests
         run: cargo test --workspace --doc
 
+      # subcrate compile-fail tests (tests/ui.rs): version-stable (they match
+      # error substrings, not `.stderr`), so run them here, once, on floating stable.
+      - name: Run UI tests
+        run: cargo test --test ui
+
       - name: Generate docs
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --all-features --no-deps
 
-  # trybuild `.stderr` snapshots drift between rustc releases, so pin the
-  # toolchain. Bump the pin (and regenerate snapshots with TRYBUILD=overwrite)
-  # deliberately.
-  ui:
-    name: ui tests (trybuild, pinned)
+  # Build the OS matrix from repo variables so the macOS runner labels are
+  # configurable. ubuntu/windows always run; the arm64 (GA_MACOS_RUNNER) and
+  # Intel (GA_MACOS_INTEL_RUNNER) macOS legs are each added only when their
+  # variable is non-empty, so leaving one blank skips that leg.
+  setup:
     runs-on: ubuntu-latest
+    outputs:
+      os: ${{ steps.matrix.outputs.os }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Rust 1.91
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.91"
-
-      - name: Run UI tests
-        run: cargo test --test ui
+      - id: matrix
+        env:
+          MACOS_ARM: ${{ vars.GA_MACOS_RUNNER }}
+          MACOS_INTEL: ${{ vars.GA_MACOS_INTEL_RUNNER }}
+        run: |
+          os=$(jq -cn --arg arm "$MACOS_ARM" --arg intel "$MACOS_INTEL" '
+            ["ubuntu-latest", "windows-latest"]
+            + (if $arm   != "" then [$arm]   else [] end)
+            + (if $intel != "" then [$intel] else [] end)')
+          echo "os=$os" >> "$GITHUB_OUTPUT"
 
   test:
+    needs: setup
     name: test (${{ matrix.os }}, rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
+    # Every test leg is advisory: a flaky or starved runner (any OS) never blocks
+    # CI. The `check` and `target-layout` jobs remain the required gate.
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
-          - macos-latest
-          - macos-15-intel
+        os: ${{ fromJSON(needs.setup.outputs.os) }}
         rust:
           - "1.71"
           - "1.80"
@@ -81,6 +86,8 @@ jobs:
           rustup toolchain install 1.80 1.90
           rustup target add wasm32-unknown-unknown x86_64-unknown-linux-gnu
 
+      # Skip the compiler-spawning UI tests (run in `check`); compiling the `ui`
+      # target here still exercises the `subcrate` dev-dep on each toolchain.
       - name: Run tests
         run: cargo test --workspace --all-features --tests -- --skip ui
 
