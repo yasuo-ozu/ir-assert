@@ -35,9 +35,8 @@ jobs:
         run: cargo doc --workspace --all-features --no-deps
 
   # Build the OS matrix from repo variables so the macOS runner labels are
-  # configurable. ubuntu/windows always run; the arm64 (GA_MACOS_RUNNER) and
-  # Intel (GA_MACOS_INTEL_RUNNER) macOS legs are each added only when their
-  # variable is non-empty, so leaving one blank skips that leg.
+  # configurable. ubuntu/windows always run; GA_MACOS_RUNNER / GA_MACOS_INTEL_RUNNER
+  # default to macos-latest / macos-15-intel when unset, or skip that leg if `no`.
   setup:
     runs-on: ubuntu-latest
     outputs:
