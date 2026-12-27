@@ -144,6 +144,7 @@ pub fn __macro_internal(
     pred: &dyn Predicate,
     pred_str: &str,
     target_names: &[&str],
+    features: &[&str],
 ) {
     // Prefer Cargo's configured target dir to keep outputs in a writable/project-local location.
     // This also avoids deriving `/ir-assert...` when invoked from doctests.
@@ -159,7 +160,7 @@ pub fn __macro_internal(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    let ctx = build::BuildContext { cargo, rustup, manifest_dir, crate_name, is_test };
+    let ctx = build::BuildContext { cargo, rustup, manifest_dir, crate_name, is_test, features };
 
     // 1. Collect all environments from the predicate tree
     let mut envs = Vec::new();
